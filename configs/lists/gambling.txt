@@ -1,0 +1,2 @@
+bet.example
+casino.example

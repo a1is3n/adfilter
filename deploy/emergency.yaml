@@ -1,0 +1,28 @@
+# Acil durum yapılandırması (statik YAML). DNS düğümü kontrol düzlemine
+# (adfilter-api) ulaşamıyor ve diskte geçerli snapshot yoksa bu yapılandırmayla
+# açılır (on_unavailable fail_open). Kontrol düzlemine bağlanılınca kendiliğinden
+# normal moda dönülür. Bu durum loglarda ERROR olarak ve
+# coredns_adfilter_emergency_mode metriğinde (1) görünür.
+#
+# "cached: true" kategoriler, düğümün kontrol düzleminden aynı adla son aldığı
+# ve diskte (state_dir/lists) tuttuğu listeyi kullanır. Liste diskte yoksa
+# (ör. ilk kurulum, silinmiş volume) kategori boş kalır ve yalnızca yerleşik
+# doh-bypass engellenir; bulunamayan listeler açılış logunda ve
+# coredns_adfilter_category_lists_missing metriğinde görünür.
+# Kendi yapılandırmanızı /etc/adfilter/emergency.yaml olarak bağlayabilirsiniz.
+
+timezone: Europe/Istanbul
+default_policy: 1
+filter_fqdn: filtre.example.internal # örnek ad
+exempt:
+  domains: [example.internal, in-addr.arpa]
+categories:
+  - {name: malware, cached: true, block_response: zero_ip}
+  - {name: phishing, cached: true, block_response: zero_ip}
+  - {name: cryptojacking, cached: true, block_response: zero_ip}
+  - {name: hagezi-tif, cached: true, block_response: zero_ip}
+policies:
+  - id: 1
+    name: Acil durum
+    blocked_categories: [doh-bypass, malware, phishing, cryptojacking, hagezi-tif]
+    block_response: nxdomain

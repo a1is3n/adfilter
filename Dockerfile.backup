@@ -1,0 +1,17 @@
+# syntax=docker/dockerfile:1
+# adfilter-backup: pg_dump/pg_restore için PostgreSQL imajı (sunucuyla aynı
+# ana sürüm) + Go ile yazılmış yedekleme aracı. Sunucu süreci çalışmaz.
+FROM golang:1.27.4 AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+COPY . .
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/adfilter-backup ./cmd/adfilter-backup
+
+FROM postgres:17-alpine
+COPY --from=build /out/adfilter-backup /usr/local/bin/adfilter-backup
+ENV HOME=/tmp
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/adfilter-backup"]
+CMD ["run"]

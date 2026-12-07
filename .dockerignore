@@ -1,0 +1,8 @@
+.git
+bin
+web/node_modules
+web/dist
+# Sırlar derleme bağlamına hiçbir dizinden girmez (deploy/dns2/secrets dahil).
+**/secrets
+**/*.keytab
+**/.env*

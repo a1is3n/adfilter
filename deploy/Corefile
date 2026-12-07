@@ -1,0 +1,80 @@
+# adfilter-dns Corefile (kontrol düzlemi modu). Ortam değişkenleri adfilter-dns
+# tarafından genişletilir: {$X} zorunlu, {$X:-} opsiyonel (boşsa kaldırılır),
+# {$X:-v} varsayılanlı.
+#   ADFILTER_API            kontrol düzlemi, ör. filtre.example.internal:8443
+#   AD_DOMAIN               iç AD domaini (example.internal)
+#   AD_DNS_1, AD_DNS_2      AD DNS sunucuları; AD_DNS_2 opsiyonel (yedek)
+#   AD_DNS_POLICY           AD DNS seçimi: sequential (varsayılan; önce AD_DNS_1), random, round_robin
+#   UPSTREAM_1, UPSTREAM_2  dış çözümleyiciler; UPSTREAM_2 opsiyonel
+#   ADFILTER_LOG_URL        ClickHouse HTTPS adresi (varsayılan https://clickhouse:9443;
+#                           uzak düğümde https://filtre.example.internal:9443); off => loglama kapalı
+#   ADFILTER_LOG_SPOOL_MAX  ClickHouse'a ulaşılamazken disk tamponu üst sınırı (1GB)
+#   ADFILTER_NODE_METRICS   CoreDNS /metrics adresi (varsayılan 127.0.0.1:9153, yalnızca konteyner içi)
+#   ADFILTER_GELF_ADDRESS   Graylog GELF TCP adresi (host:port); off => kapalı. Paneldeki
+#                           ayar doluysa o kullanılır; bu değer acil durum modu içindir.
+#   ADFILTER_GELF_TLS       true => GELF TLS ile (iç CA ve sistem kökleriyle doğrulanır)
+# Sırlar: /run/secrets/node_token (düğüm token'ı), /run/secrets/tls_ca (API ve
+# ClickHouse sertifikalarını imzalayan iç CA kökü), /run/secrets/clickhouse_node_password
+# (ClickHouse adfilter_node kullanıcısı; yalnızca dns_log'a INSERT).
+
+# İç domain ve iç ağın ters DNS bölgesi (10.0.0.0/8) doğrudan AD DNS'e gider;
+# filtre uygulanmaz. Diğer ters sorgular dış çözümleyicilere gider.
+{$AD_DOMAIN} 10.in-addr.arpa {
+    errors
+    cache 60
+    # AD_DNS_POLICY (varsayılan sequential): AD_DNS_2 yalnızca AD_DNS_1 cevap
+    # vermezse kullanılır (ikinci yerel DC ya da çok lokasyonlu kurulumda başka
+    # lokasyonun DC'si, WAN üzerinden). random / round_robin ikisine de dağıtır.
+    # max_fails 2: iki başarısız denemede sunucu düşük sayılır, health_check
+    # 5 sn'de bir yoklar; AD_DNS_1 dönünce sorgular ona geri döner.
+    forward . {$AD_DNS_1} {$AD_DNS_2:-} {
+        policy {$AD_DNS_POLICY:-sequential}
+        health_check 5s
+        max_fails 2
+    }
+}
+
+. {
+    errors
+    health :8080
+    ready :8181
+    # CoreDNS metrikleri kimlik doğrulaması desteklemez; yalnızca konteyner
+    # içinden erişilir. Özetleri durum raporuyla API'ye ve panele gider.
+    prometheus {$ADFILTER_NODE_METRICS:-127.0.0.1:9153}
+    # Sıra direktif listesiyle belirlenir: adfilter → cache → forward
+    adfilter {
+        api {$ADFILTER_API}
+        token_file /run/secrets/node_token
+        ca_file /run/secrets/tls_ca
+        state_dir /var/lib/adfilter
+        startup_timeout 60s
+        max_age 24h
+        # API'ye ulaşılamazken heartbeat'ler düğüme gelmez; bağlantı koptuğunda
+        # geçerli olan oturumlar en fazla bu süre korunur (off: kapalı).
+        session_hold 8h
+        # API'ye ulaşılamıyor ve diskte geçerli snapshot yoksa:
+        # fail_open: acil durum yapılandırmasıyla aç, fail_closed: açma
+        on_unavailable {$ADFILTER_ON_UNAVAILABLE:-fail_open}
+        emergency_config /etc/adfilter/emergency.yaml
+        # Sorgu logları: bellekte toplanır, 1 sn'de bir veya 10.000 kayıtta bir
+        # ClickHouse'a yazılır. Kuyruk (100.000) doluysa log düşürülür ve
+        # coredns_adfilter_log_dropped_total'da sayılır; ClickHouse'a
+        # ulaşılamazken kayıtlar disk tamponunda bekler.
+        log_url {$ADFILTER_LOG_URL:-https://clickhouse:9443}
+        log_password_file /run/secrets/clickhouse_node_password
+        log_ca_file /run/secrets/tls_ca
+        log_spool_dir /var/lib/adfilter/logspool
+        log_spool_max {$ADFILTER_LOG_SPOOL_MAX:-1GB}
+        # Servis logları (ham sorgu logları değil) Graylog'a da gönderilir.
+        gelf_address {$ADFILTER_GELF_ADDRESS:-off}
+        gelf_tls {$ADFILTER_GELF_TLS:-false}
+    }
+    cache 300
+    # Paneldeki koşullu yönlendirmeler ve dış DNS sunucuları (Ayarlar → DNS).
+    # Panelde dış DNS yoksa, hepsi düşükse veya acil durum modunda aşağıdaki
+    # forward kullanılır.
+    adforward
+    forward . {$UPSTREAM_1:-1.1.1.1} {$UPSTREAM_2:-} {
+        health_check 5s
+    }
+}

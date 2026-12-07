@@ -1,0 +1,228 @@
+# adfilter: kontrol düzlemi (API, heartbeat), DNS düğümü, PostgreSQL,
+# ClickHouse (sorgu logları) ve günlük yedekleme. Kurulum adımları için
+# KURULUM.md'ye bakın.
+#
+# Sertleştirme: tüm konteynerler root olmayan kullanıcıyla, salt okunur kök
+# dosya sistemiyle (yazılan yerler volume veya tmpfs), tüm Linux yetkileri
+# düşürülmüş ve no-new-privileges ile çalışır; bellek sınırları ve Go
+# servislerinde GOMEMLIMIT tanımlıdır. 53/80/443 için root gerekmez (Docker
+# konteynerlerinde net.ipv4.ip_unprivileged_port_start=0).
+name: adfilter
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: {max-size: "20m", max-file: "5"}
+
+x-dns-env: &dns-env
+  ADFILTER_API: adfilter-api:8443
+  AD_DOMAIN: ${AD_DOMAIN:-example.internal}
+  AD_DNS_1: ${AD_DNS_1:-10.0.0.10}
+  AD_DNS_2: ${AD_DNS_2:-}          # opsiyonel ikinci DC (yedek)
+  # sequential: AD_DNS_2 yalnızca AD_DNS_1 cevap vermezse; random / round_robin: ikisine dağıt
+  AD_DNS_POLICY: ${AD_DNS_POLICY:-sequential}
+  UPSTREAM_1: ${UPSTREAM_1:-1.1.1.1}
+  UPSTREAM_2: ${UPSTREAM_2:-9.9.9.9}
+  # API'ye ulaşılamıyor ve geçerli snapshot yoksa: fail_open (acil durum
+  # yapılandırmasıyla aç) veya fail_closed (açma)
+  ADFILTER_ON_UNAVAILABLE: ${ADFILTER_ON_UNAVAILABLE:-fail_open}
+  # Sorgu logları; off => kapalı. Uzak düğümde https://<filtre FQDN>:9443.
+  ADFILTER_LOG_URL: ${ADFILTER_LOG_URL:-https://clickhouse:9443}
+  ADFILTER_LOG_SPOOL_MAX: ${ADFILTER_LOG_SPOOL_MAX:-1GB}
+  # Graylog: paneldeki ayar kullanılır; buradaki adres yalnızca acil durum
+  # modunda (ayarlar henüz alınamamışken) geçerlidir. off => kapalı.
+  ADFILTER_GELF_ADDRESS: ${ADFILTER_GELF_ADDRESS:-off}
+  ADFILTER_GELF_TLS: ${ADFILTER_GELF_TLS:-false}
+  # Düğüm belleği 1 GB; Go çöp toplayıcısı bu sınıra göre çalışır.
+  GOMEMLIMIT: ${ADFILTER_DNS_GOMEMLIMIT:-800MiB}
+
+services:
+  postgres:
+    <<: *hardening
+    image: postgres:17-alpine
+    user: postgres
+    environment:
+      POSTGRES_USER: adfilter
+      POSTGRES_DB: adfilter
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets: [db_password]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    tmpfs: [/var/run/postgresql, /tmp]
+    shm_size: 128m
+    mem_limit: ${ADFILTER_PG_MEMORY:-1g}
+    healthcheck:
+      # -h: ilk kurulumda imajın yalnızca unix soketini dinleyen geçici
+      # sunucusu sağlıklı sayılmasın (API erken başlayıp bir kez çökmesin).
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "adfilter", "-d", "adfilter"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  adfilter-api:
+    <<: *hardening
+    build: {context: ., dockerfile: Dockerfile.api}
+    image: adfilter-api:dev
+    # Graylog'daki GELF `source`/`node` alanı ve SMTP EHLO adı; yoksa konteyner kimliği olur.
+    hostname: ${ADFILTER_API_HOSTNAME:-adfilter}
+    depends_on:
+      postgres: {condition: service_healthy}
+    command: ["-config", "/etc/adfilter/api.yaml"]
+    environment:
+      ADFILTER_DATABASE_URL_FILE: /run/secrets/database_url
+      ADFILTER_ADMIN_TOKEN_FILE: /run/secrets/admin_token
+      ADFILTER_ADMIN_TOKEN_NAME: admin
+      # SMTP parolasını şifreleyen anahtar. Veritabanı yedeklerine girmez;
+      # ayrıca yedekleyin (kaybolursa parola panelden yeniden girilir).
+      ADFILTER_SECRET_KEY_FILE: /run/secrets/secret_key
+      # Heartbeat (SPNEGO) ve LDAP. Kerberos'suz çalıştırmak için
+      # ADFILTER_KEYTAB_FILE= (boş) verin; heartbeat uçları 503 döner.
+      ADFILTER_KEYTAB_FILE: ${ADFILTER_KEYTAB_FILE-/run/secrets/keytab}
+      ADFILTER_KRB5_REALM: ${AD_REALM:-EXAMPLE.INTERNAL}
+      ADFILTER_SPN: HTTP/${ADFILTER_FQDN:-filtre.example.internal}
+      ADFILTER_SERVICE_ACCOUNT: ${AD_SERVICE_ACCOUNT:-svc_adfilter}
+      ADFILTER_LDAP_URL: ${AD_LDAP_URL:-ldaps://dc1.example.internal}
+      ADFILTER_LDAP_CA_FILE: /run/secrets/tls_ca # DC'nin LDAPS sertifikasını imzalayan iç CA
+      # Yönetici token'ının yetkileri: manage (yönetim) ve/veya logs (ham
+      # sorgu logları, KVKK). Log yetkisi ayrıca verilmelidir.
+      ADFILTER_ADMIN_TOKEN_PERMISSIONS: ${ADFILTER_ADMIN_TOKEN_PERMISSIONS:-manage}
+      # Sorgu logları (ClickHouse). Boş => log araması kapalı.
+      ADFILTER_CLICKHOUSE_URL: ${ADFILTER_CLICKHOUSE_URL-https://clickhouse:9443}
+      ADFILTER_CLICKHOUSE_PASSWORD_FILE: /run/secrets/clickhouse_api_password
+      ADFILTER_CLICKHOUSE_CA_FILE: /run/secrets/tls_ca
+      # Blocklist güncelleyicisi (UT1, Hagezi). İsteğe bağlı HTTP proxy.
+      ADFILTER_UPDATER_ENABLED: ${ADFILTER_UPDATER_ENABLED:-true}
+      ADFILTER_UPDATER_PROXY: ${ADFILTER_UPDATER_PROXY:-}
+      # true => http:// ve iç ağdaki (özel adresli) liste aynalarına izin verir.
+      ADFILTER_UPDATER_ALLOW_INSECURE: ${ADFILTER_UPDATER_ALLOW_INSECURE:-false}
+      # Panel adları (Host/SNI); boş => ADFILTER_SPN'deki ad. Başka adlar engelleme sayfasını görür.
+      ADFILTER_WEB_HOSTS: ${ADFILTER_WEB_HOSTS:-}
+      # Rol grupları (ad veya SID, virgülle); boş => api.yaml web.roles, o da
+      # boşsa DNSFilter-Admins / -Viewers / -LogViewers.
+      ADFILTER_WEB_ADMINS: ${ADFILTER_WEB_ADMINS:-}
+      ADFILTER_WEB_VIEWERS: ${ADFILTER_WEB_VIEWERS:-}
+      ADFILTER_WEB_LOG_VIEWERS: ${ADFILTER_WEB_LOG_VIEWERS:-}
+      # Denetim kaydının saklama süresi (gün); -1 => hiç silinmez.
+      ADFILTER_AUDIT_RETENTION_DAYS: ${ADFILTER_AUDIT_RETENTION_DAYS:-365}
+      # /metrics (8443): token + IP izin listesi (virgülle ayrılmış IP/CIDR;
+      # boş => yalnızca konteynerin kendisi).
+      ADFILTER_METRICS_TOKEN_FILE: /run/secrets/metrics_token
+      ADFILTER_METRICS_ALLOW: ${ADFILTER_METRICS_ALLOW:-}
+      # Graylog TLS sertifikasını imzalayan CA; boş => tls_ca.
+      ADFILTER_GELF_CA_FILE: ${ADFILTER_GELF_CA_FILE:-}
+      # RADIUS (hotspot) oturum API'si: izinli çağıran (RADIUS sunucusu) ve
+      # oturum yazılabilecek subnet'ler (virgülle ayrılmış IP/CIDR). İkisi de
+      # boşsa özellik kapalı (KURULUM.md "RADIUS oturumları (hotspot)").
+      ADFILTER_RADIUS_TOKEN_FILE: /run/secrets/radius_token
+      ADFILTER_RADIUS_CALLERS: ${ADFILTER_RADIUS_CALLERS:-}
+      ADFILTER_RADIUS_SUBNETS: ${ADFILTER_RADIUS_SUBNETS:-}
+      # Liste güncellemesi büyük listelerde geçici olarak birkaç yüz MB kullanır.
+      GOMEMLIMIT: ${ADFILTER_API_GOMEMLIMIT:-1200MiB}
+    secrets: [database_url, admin_token, secret_key, tls_cert, tls_key, tls_ca, keytab, clickhouse_api_password, metrics_token, radius_token]
+    # DC'nin adı (LDAPS sertifikası ve ldap/<fqdn> SPN'i için) AD DNS'ten çözülür;
+    # compose servis adları yine Docker'ın kendi DNS'inden gelir.
+    dns: ["${AD_DNS_1:-10.0.0.10}"]
+    volumes:
+      - ./deploy/api.yaml:/etc/adfilter/api.yaml:ro
+      - apidata:/var/lib/adfilter
+    tmpfs: [/tmp]
+    mem_limit: ${ADFILTER_API_MEMORY:-1536m}
+    ports:
+      - "${ADFILTER_HTTPS_PORT:-443}:443"
+      # 80: filtre.example.internal HTTPS'e yönlendirilir; engellenen adlar engelleme sayfasını görür.
+      - "${ADFILTER_HTTP_PORT:-80}:80"
+      - "${ADFILTER_NODE_PORT:-8443}:8443"
+
+  # Sorgu logları. Yalnızca TLS'li HTTP arayüzü (9443) açıktır; kullanıcılar
+  # deploy/clickhouse/users.d/adfilter.xml'de: adfilter_api (veritabanı sahibi)
+  # ve adfilter_node (yalnızca dns_log'a INSERT). Sertifika API ile aynıdır
+  # (SAN'da "clickhouse" ve filtre FQDN'i olmalı). Port yalnızca DNS düğümlerine
+  # ve API'ye açılmalıdır (KURULUM.md "Sorgu logları"). Bellek 2 GB; sunucu sınırı
+  # config.d/adfilter.xml'de (max_server_memory_usage 1,6 GB).
+  clickhouse:
+    <<: *hardening
+    image: clickhouse/clickhouse-server:26.3.52.9
+    user: "101:101"
+    entrypoint: ["/adfilter-entrypoint.sh"]
+    secrets: [tls_cert, tls_key, clickhouse_api_password, clickhouse_node_password]
+    volumes:
+      - chdata:/var/lib/clickhouse
+      - ./deploy/clickhouse/config.d/adfilter.xml:/etc/clickhouse-server/config.d/adfilter.xml:ro
+      - ./deploy/clickhouse/users.d/adfilter.xml:/etc/clickhouse-server/users.d/adfilter.xml:ro
+      - ./deploy/clickhouse/entrypoint.sh:/adfilter-entrypoint.sh:ro
+    tmpfs: [/tmp, /var/log/clickhouse-server]
+    mem_limit: ${ADFILTER_CLICKHOUSE_MEMORY:-2g}
+    ulimits:
+      nofile: {soft: 262144, hard: 262144}
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "--no-check-certificate", "https://127.0.0.1:9443/ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    ports:
+      - "${ADFILTER_CLICKHOUSE_PORT:-9443}:9443"
+
+  adfilter-dns:
+    <<: *hardening
+    build: {context: ., dockerfile: Dockerfile.dns}
+    image: adfilter-dns:dev
+    # Düğüm adı: sorgu loglarında (dns_log.node) ve API'nin düğüm listesinde görünür.
+    hostname: ${ADFILTER_NODE_NAME:-dns1}
+    depends_on:
+      adfilter-api: {condition: service_healthy}
+    # ClickHouse'a bağımlı değildir: ulaşılamazsa loglar disk tamponunda bekler.
+    environment: *dns-env
+    secrets: [node_token, tls_ca, clickhouse_node_password]
+    volumes: [dnsstate:/var/lib/adfilter]
+    tmpfs: [/tmp]
+    mem_limit: ${ADFILTER_DNS_MEMORY:-1g}
+    ports:
+      - "${ADFILTER_DNS_PORT:-53}:53/udp"
+      - "${ADFILTER_DNS_PORT:-53}:53/tcp"
+
+  # Günlük yedek: PostgreSQL (pg_dump) ve ClickHouse şema + özet tabloları
+  # (ham sorgu logları hariç); ADFILTER_BACKUP_KEEP_DAYS gün saklanır. Hedef
+  # dizin host'ta ADFILTER_BACKUP_DIR (varsayılan ./backups; 65532 kullanıcısı
+  # yazabilmeli). Geri yükleme: KURULUM.md "Yedekleme ve geri yükleme".
+  adfilter-backup:
+    <<: *hardening
+    build: {context: ., dockerfile: Dockerfile.backup}
+    image: adfilter-backup:dev
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      ADFILTER_DATABASE_URL_FILE: /run/secrets/database_url
+      ADFILTER_CLICKHOUSE_URL: ${ADFILTER_CLICKHOUSE_URL-https://clickhouse:9443}
+      ADFILTER_CLICKHOUSE_PASSWORD_FILE: /run/secrets/clickhouse_api_password
+      ADFILTER_CLICKHOUSE_CA_FILE: /run/secrets/tls_ca
+      ADFILTER_BACKUP_TIME: ${ADFILTER_BACKUP_TIME:-02:30}
+      ADFILTER_BACKUP_KEEP_DAYS: ${ADFILTER_BACKUP_KEEP_DAYS:-14}
+    secrets: [database_url, clickhouse_api_password, tls_ca]
+    volumes:
+      - ${ADFILTER_BACKUP_DIR:-./backups}:/backups
+    tmpfs: [/tmp]
+    mem_limit: 512m
+
+secrets:
+  db_password: {file: ./secrets/db_password}
+  database_url: {file: ./secrets/database_url}
+  admin_token: {file: ./secrets/admin_token}
+  node_token: {file: ./secrets/node_token}
+  tls_cert: {file: ./secrets/tls/cert.pem}
+  tls_key: {file: ./secrets/tls/key.pem}
+  tls_ca: {file: ./secrets/tls/ca.pem}
+  keytab: {file: ./secrets/adfilter.keytab}
+  clickhouse_api_password: {file: ./secrets/clickhouse_api_password}
+  clickhouse_node_password: {file: ./secrets/clickhouse_node_password}
+  metrics_token: {file: ./secrets/metrics_token}
+  radius_token: {file: ./secrets/radius_token}
+  secret_key: {file: ./secrets/secret_key}
+
+volumes:
+  pgdata:
+  apidata:
+  dnsstate:
+  chdata:

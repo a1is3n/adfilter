@@ -1,0 +1,160 @@
+syntax = "proto3";
+
+package adfilter.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/a1is3n/adfilter/gen/adfilterv1;adfilterv1";
+
+// StateService, kontrol düzleminden (adfilter-api) DNS düğümlerine politika
+// durumunu aktarır. Kimlik doğrulama gRPC metadata'sındaki
+// "authorization: Bearer <düğüm token'ı>" ile yapılır (ileride mTLS eklenebilir).
+service StateService {
+  // Watch önce düğümün eksiğini (tam snapshot veya have_version'dan sonraki
+  // deltalar) gönderir, ardından değişiklikleri canlı olarak akıtır.
+  rpc Watch(WatchRequest) returns (stream StateUpdate);
+}
+
+message WatchRequest {
+  // Düğümün elindeki son sürüm; 0 => tam snapshot iste.
+  uint64 have_version = 1;
+  // Bilgi amaçlıdır (loglar ve arayüz); kimlik token'dan belirlenir.
+  string node_name = 2;
+}
+
+// StateUpdate tam snapshot (full=true) veya delta taşır. Delta'da yalnızca
+// değişen varlıklar gelir; "upsert" alanları ekle/güncelle, "deleted_*"
+// alanları silme anlamına gelir. Yalnızca touches içeren mesajlar sürümü
+// değiştirmez (version mevcut sürümdür).
+message StateUpdate {
+  uint64 version = 1;
+  bool full = 2;
+  Settings settings = 3; // full'da her zaman, delta'da değiştiyse
+  repeated Policy policies = 4;
+  repeated Rule rules = 5;
+  repeated Category categories = 6;
+  repeated Session sessions = 7;
+  repeated uint32 deleted_policies = 8;
+  repeated uint32 deleted_rules = 9;
+  repeated uint32 deleted_categories = 10;
+  repeated string deleted_sessions = 11; // IP adresleri
+  repeated SessionTouch touches = 12;
+}
+
+message Settings {
+  uint32 default_policy = 1;
+  string timezone = 2;
+  string filter_fqdn = 3;
+  string block_page_host = 4;
+  string block_page_ipv4 = 5;
+  string block_page_ipv6 = 6;
+  uint32 block_ttl = 7;
+  repeated string exempt_domains = 8;
+  bool log_exempt = 9;
+  uint32 session_ttl_seconds = 10;
+  repeated string shared_hosts = 11; // çok kullanıcılı IP/subnet'ler
+  // Graylog GELF TCP adresi (host:port); boş => kapalı. Ham sorgu logları gönderilmez.
+  string gelf_address = 12;
+  bool gelf_tls = 13;
+  // Koşullu yönlendirmeler: domain filtrelenmeden sunuculara sorulur.
+  repeated Forwarder forwarders = 14;
+  // Dış DNS sunucuları ("ip:port"); boş => düğümün Corefile'ındaki forward.
+  repeated string upstreams = 15;
+}
+
+message Forwarder {
+  string domain = 1;
+  repeated string servers = 2; // "ip:port"
+}
+
+message Policy {
+  uint32 id = 1;
+  string name = 2;
+  repeated string blocked_categories = 3; // kategori adları
+  repeated string whitelist = 4;
+  repeated string blacklist = 5;
+  bool safesearch = 6;
+  string block_response = 7;
+  // Yalnızca beyaz liste: beyaz listede olmayan her ad engellenir.
+  bool allowlist_only = 8;
+  // Merkezi listenin bu politikaya uygulanan girdileri. Doluysa whitelist ve
+  // blacklist yok sayılır (onlar yalnızca eski düğümler için aynı domainleri
+  // taşır).
+  repeated ListEntry entries = 9;
+}
+
+message ListEntry {
+  uint32 id = 1;
+  bool allow = 2; // true: beyaz, false: kara
+  string domain = 3;
+  // Kapsam genişliği. Bir ada hem beyaz hem kara girdi uyarsa önce daha
+  // belirli (uzun) ad kazanır; adlar aynıysa genişliği küçük (daha dar
+  // kapsamlı) olan, o da eşitse kara girdi kazanır.
+  uint32 width = 4;
+}
+
+message Schedule {
+  repeated int32 days = 1; // 0=Pazar ... 6=Cumartesi; boş => her gün
+  int32 start_minute = 2;
+  int32 end_minute = 3;
+}
+
+message Rule {
+  uint32 id = 1;
+  string selector_type = 2;
+  string selector = 3;
+  string sid = 4;
+  uint32 policy_id = 5;
+  int32 priority = 6;
+  bool locked = 7;
+  bool enabled = 8;
+  Schedule schedule = 9; // yoksa her zaman etkin
+  // Kuralın seçicileri; yalnızca birden çoksa gönderilir. Doluysa 2-4 yok
+  // sayılır; 2-4 temsilci seçicidir (ilk; kilitli kuralda ilk ip/subnet) ve
+  // yalnızca seçicileri tanımayan eski düğümler içindir.
+  repeated Selector selectors = 10;
+  // Kuralın zaman aralıkları; yalnızca birden çoksa gönderilir (herhangi
+  // biri tutarsa etkin). Doluysa 9 yok sayılır; 9 ilk aralıktır ve yalnızca
+  // aralıkları tanımayan eski düğümler içindir.
+  repeated Schedule schedules = 11;
+}
+
+message Selector {
+  string type = 1;
+  string value = 2;
+  string sid = 3;
+}
+
+// Category yalnızca meta veri taşır. Domain listesi düğüm tarafından
+// GET /v1/categories/{id}/{sha256} ile (gzip) indirilir ve diskte cache'lenir.
+message Category {
+  uint32 id = 1;
+  string name = 2;
+  string sha256 = 3; // normalleştirilmiş liste içeriğinin özeti; boş => liste yok
+  uint32 domain_count = 4;
+  // Kategori bazında engelleme cevabı; boş => politikadaki tip.
+  string block_response = 5;
+}
+
+message Group {
+  string sid = 1;
+  string name = 2;
+}
+
+message Session {
+  string ip = 1;
+  string username = 2;
+  string user_sid = 3;
+  repeated Group groups = 4;
+  google.protobuf.Timestamp last_seen = 5;
+  // source oturumun kaynağıdır: "" / "heartbeat" (SPNEGO, AD kullanıcısı) veya
+  // "radius" (hotspot). RADIUS oturumlarında kullanıcı kuralları uygulanmaz.
+  string source = 6;
+}
+
+// SessionTouch, oturumun yalnızca last_seen değerini günceller. Sona erme
+// zamanını düğüm last_seen + session_ttl olarak hesaplar.
+message SessionTouch {
+  string ip = 1;
+  google.protobuf.Timestamp last_seen = 2;
+}

@@ -1,0 +1,108 @@
+# adfilter-api yapılandırması (docker compose). Sırlar ortam değişkenleri ve
+# /run/secrets dosyalarıyla verilir; bu dosyaya yazılmaz.
+listen: ":443"
+http_listen: ":80"            # filtre adı -> HTTPS yönlendirmesi, diğer adlar -> engelleme sayfası
+node_listen: ":8443"
+data_dir: /var/lib/adfilter
+tls:
+  cert_file: /run/secrets/tls_cert
+  key_file: /run/secrets/tls_key
+changes_retention: 168h
+audit_retention_days: 365    # denetim kaydı saklama süresi (kişisel veri içerir); -1 => hiç silinmez
+stream_keepalive: 30s
+database_down_after: 30s      # PostgreSQL bu kadar süre erişilemezse düğüm akışları kapatılır (düğümler oturumları korur), database_down Graylog'a gider
+
+# Heartbeat (SPNEGO) ve LDAP. Ortama özgü değerler docker-compose.yml'deki
+# ortam değişkenlerinden gelir (ADFILTER_KEYTAB_FILE, ADFILTER_KRB5_REALM,
+# ADFILTER_SPN, ADFILTER_SERVICE_ACCOUNT, ADFILTER_LDAP_URL, ADFILTER_LDAP_CA_FILE).
+# Üretim: ldap.url = ldaps://dc1.example.internal (compose varsayılanı).
+kerberos:
+  max_clock_skew: 5m
+  # kdcs: [dc1.example.internal]      # boş => LDAP sunucusu
+ldap:
+  # base_dn: DC=example,DC=internal    # boş => realm'den türetilir
+  timeout: 5s
+  group_cache_ttl: 10m         # kullanıcı grupları
+  sid_cache_ttl: 1h            # SID -> grup adı
+  stale_max: 24h               # LDAP'a ulaşılamazken son bilinen grupların ömrü
+heartbeat:
+  trusted_proxies: []          # API proxy arkasında değil; X-Forwarded-For kullanılmaz
+  rate_limit_per_minute: 30    # IP başına
+  auth_failure_limit: 5        # auth_failure_window içinde başarısız Kerberos denemesi
+  auth_failure_window: 10m
+  touch_interval: 15s          # last_seen'in DNS düğümlerine toplu yayın aralığı
+  work_timeout: 30s            # kimlik doğrulandıktan sonra oturum kaydının üst sınırı (istemciden bağımsız)
+  slow_log: 2s                 # bunu aşan heartbeat'ler aşama süreleriyle loglanır (event=heartbeat_slow)
+
+# Sorgu logları (ClickHouse). Adres ve parola compose'dan gelir
+# (ADFILTER_CLICKHOUSE_URL, ADFILTER_CLICKHOUSE_PASSWORD_FILE, ADFILTER_CLICKHOUSE_CA_FILE).
+# Saklama süreleri ayarlardadır (log_retention_days, log_summary_retention_days)
+# ve retention_check aralığında tablolara uygulanır.
+clickhouse:
+  user: adfilter_api
+  timeout: 60s
+  retention_check: 1m
+
+# Blocklist güncelleyicisi. Kaynaklar, aralıkları ve kategori bazında
+# engelleme cevapları panelden yönetilir (Kategoriler ve kaynaklar).
+updater:
+  enabled: true
+  # proxy: http://proxy.example.internal:3128   # boş => HTTPS_PROXY ortam değişkeni, yoksa doğrudan
+  # allow_insecure: true       # http:// ve iç ağ adresli kaynaklara izin (iç liste aynası); varsayılan kapalı
+  timeout: 10m                 # indirme başına
+  max_list_mb: 1024            # açılmış liste üst sınırı
+  error_retry: 30m             # başarısız denemeden sonra en fazla bekleme
+
+# Web arayüzü ve girişi.
+web:
+  # Rol grupları yalnızca buradan (veya ADFILTER_WEB_ADMINS / _VIEWERS /
+  # _LOG_VIEWERS, virgülle ayrılmış) değişir; arayüzde salt okunur görünür.
+  # Her girdi grup adı (açılışta dizinden SID'e çevrilir) veya SID olabilir.
+  roles:
+    admins: [DNSFilter-Admins]          # manage
+    viewers: [DNSFilter-Viewers]        # view (salt okunur)
+    log_viewers: [DNSFilter-LogViewers] # logs (ham sorgu logları)
+  # Panel ve API'nin sunulduğu adlar (Host/SNI). Başka adlar engelleme
+  # sayfasını görür. Boş => filtre FQDN'i (ADFILTER_SPN'den).
+  # hosts: [filtre.example.internal]
+  session_ttl: 8h              # mutlak oturum süresi
+  idle_timeout: 30m            # hareketsizlik
+  max_login_failures: 5        # kullanıcı başına, login_failure_window içinde
+  max_ip_login_failures: 20    # IP başına
+  login_failure_window: 15m
+  # Kullanıcıya servis hesabının okuyamadığı bir ince ayarlı parola ilkesi
+  # (PSO) uygulanmışsa varsayılan kilitleme eşiği.
+  assumed_lockout_threshold: 3
+
+# SMTP parolasını şifreleyen anahtar: ADFILTER_SECRET_KEY_FILE (compose:
+# secrets/secret_key). Veritabanı yedeklerine girmez; ayrıca yedekleyin.
+# secret_key_file: /run/secrets/secret_key
+
+# /metrics (8443): token (ADFILTER_METRICS_TOKEN_FILE, compose: secrets/metrics_token)
+# ve kaynak IP izin listesi (ADFILTER_METRICS_ALLOW). Token yoksa uç kapalıdır.
+metrics:
+  allow: []                    # IP/CIDR; boş => yalnızca konteynerin kendisi
+
+# Graylog adresi panelden (Ayarlar → Graylog) gelir. TLS sertifikasını
+# imzalayan CA (ADFILTER_GELF_CA_FILE); boşsa ldap.ca_file (tls_ca).
+# gelf:
+#   ca_file: /run/secrets/tls_ca
+
+# E-posta uyarılarının eşikleri. SMTP ve alıcılar paneldedir (Ayarlar → E-posta).
+alerts:
+  check_interval: 30s
+  node_down_after: 2m          # düğüm bu kadar bağlı değilse
+  node_lag_after: 5m           # bağlı düğüm güncel durum sürümünün bu kadar gerisindeyse
+  ldap_down_after: 5m          # LDAP bu kadar art arda başarısızsa
+  list_failures: 3             # art arda başarısız liste güncellemesi
+  spool_warn_ratio: 0.5        # düğüm disk tamponu doluluk oranı
+  clickhouse_memory_warn_ratio: 0.85  # ClickHouse belleği / sunucu sınırı
+  cert_warn_days: 21           # sertifika bitişine kalan gün
+
+# Ek yönetici token'ları (acil erişim; ayarlardaki admin_tokens_enabled ile
+# kapatılabilir, her kullanımı audit log'a yazılır). permissions: view, manage
+# ve/veya logs (ham sorgu logları; KVKK gereği ayrıca verilir).
+# admin_tokens:
+#   - name: kvkk-denetim
+#     token_file: /run/secrets/logs_token
+#     permissions: [logs]

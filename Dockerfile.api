@@ -1,0 +1,28 @@
+# syntax=docker/dockerfile:1
+# Web arayüzü: kilit dosyasına birebir (npm ci); sürümler Makefile'daki
+# NODE_IMAGE ve NPM_BEFORE ile aynı kurala uyar.
+FROM node:24.21.0-bookworm-slim AS web
+WORKDIR /web
+COPY web/package.json web/package-lock.json web/.npmrc ./
+RUN --mount=type=cache,target=/root/.npm npm ci
+COPY web/ ./
+RUN npm run build
+
+FROM golang:1.27.4 AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+COPY . .
+# Arayüz binary'ye gömülür (internal/webui).
+COPY --from=web /web/dist/ internal/webui/ui/
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/adfilter-api ./cmd/adfilter-api
+RUN mkdir -p /out/data && chown 65532:65532 /out/data
+
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /out/adfilter-api /adfilter-api
+# Adlandırılmış volume ilk oluşturulduğunda bu dizinin sahipliğini alır.
+COPY --from=build --chown=65532:65532 /out/data /var/lib/adfilter
+EXPOSE 80 443 8443
+HEALTHCHECK --interval=15s --timeout=5s --start-period=20s CMD ["/adfilter-api", "healthcheck"]
+ENTRYPOINT ["/adfilter-api"]

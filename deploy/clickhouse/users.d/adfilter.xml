@@ -1,0 +1,59 @@
+<!--
+  adfilter ClickHouse kullanıcıları. Parolalar konteyner açılışında secret
+  dosyalarından ortam değişkenlerine okunur (docker-compose.yml, entrypoint).
+
+  adfilter_api : adfilter veritabanının sahibi; şemayı kurar, saklama süresini
+                 uygular, logları sorgular.
+  adfilter_node: DNS düğümleri; yalnızca adfilter.dns_log'a INSERT.
+
+  Varsayılan (parolasız) kullanıcı kaldırılır.
+-->
+<clickhouse>
+    <users>
+        <default remove="remove"/>
+
+        <adfilter_api>
+            <password from_env="CLICKHOUSE_API_PASSWORD"/>
+            <networks><ip>::/0</ip></networks>
+            <profile>adfilter_api</profile>
+            <quota>default</quota>
+            <grants>
+                <query>GRANT ALL ON adfilter.*</query>
+                <!-- İzleme: bellek uyarısı (API) ve teşhis. -->
+                <query>GRANT SELECT ON system.asynchronous_metrics</query>
+                <query>GRANT SELECT ON system.metrics</query>
+                <query>GRANT SELECT ON system.parts</query>
+                <query>GRANT SELECT ON system.merges</query>
+                <query>GRANT SELECT ON system.query_log</query>
+                <query>GRANT SELECT ON system.server_settings</query>
+            </grants>
+        </adfilter_api>
+
+        <adfilter_node>
+            <password from_env="CLICKHOUSE_NODE_PASSWORD"/>
+            <networks><ip>::/0</ip></networks>
+            <profile>adfilter_node</profile>
+            <quota>default</quota>
+            <grants>
+                <query>GRANT INSERT ON adfilter.dns_log</query>
+            </grants>
+        </adfilter_node>
+    </users>
+
+    <profiles>
+        <adfilter_api>
+            <!-- Log aramaları ve raporlar en fazla 60 sn ve 1 GB bellek
+                 kullanabilir; büyük gruplamalar diske taşar. Sunucu sınırı
+                 1,6 GB'tır (config.d/adfilter.xml). Yedekleme dışa aktarımı
+                 için süre sınırı yoktur (readonly sorgu, akış). -->
+            <max_execution_time>60</max_execution_time>
+            <max_memory_usage>1000000000</max_memory_usage>
+            <max_bytes_before_external_group_by>400000000</max_bytes_before_external_group_by>
+            <max_bytes_before_external_sort>400000000</max_bytes_before_external_sort>
+        </adfilter_api>
+        <adfilter_node>
+            <max_execution_time>30</max_execution_time>
+            <max_memory_usage>500000000</max_memory_usage>
+        </adfilter_node>
+    </profiles>
+</clickhouse>

@@ -1,0 +1,45 @@
+# adfilter-dns Corefile (statik YAML modu: -conf /etc/coredns/Corefile.static).
+# Ortam değişkenleri adfilter-dns tarafından genişletilir: {$X} zorunlu,
+# {$X:-} opsiyonel (boşsa kaldırılır), {$X:-v} varsayılanlı.
+#   AD_DOMAIN               iç AD domaini (example.internal)
+#   AD_DNS_1, AD_DNS_2      AD DNS sunucuları; AD_DNS_2 opsiyonel (yedek)
+#   AD_DNS_POLICY           AD DNS seçimi: sequential (varsayılan; önce AD_DNS_1), random, round_robin
+#   UPSTREAM_1, UPSTREAM_2  dış çözümleyiciler; UPSTREAM_2 opsiyonel
+#   ADFILTER_LOG_URL        ClickHouse HTTPS adresi; varsayılan off (loglama kapalı).
+#                           Açılırsa /run/secrets/clickhouse_node_password ve
+#                           /run/secrets/tls_ca gerekir.
+
+# İç domain ve iç ağın ters DNS bölgesi doğrudan AD DNS'e gider; filtre uygulanmaz.
+{$AD_DOMAIN} 10.in-addr.arpa {
+    errors
+    cache 60
+    # AD_DNS_POLICY (varsayılan sequential): AD_DNS_2 yalnızca AD_DNS_1 cevap
+    # vermezse kullanılır (ikinci yerel DC ya da çok lokasyonlu kurulumda başka
+    # lokasyonun DC'si, WAN üzerinden). random / round_robin ikisine de dağıtır.
+    # max_fails 2: iki başarısız denemede sunucu düşük sayılır, health_check
+    # 5 sn'de bir yoklar; AD_DNS_1 dönünce sorgular ona geri döner.
+    forward . {$AD_DNS_1} {$AD_DNS_2:-} {
+        policy {$AD_DNS_POLICY:-sequential}
+        health_check 5s
+        max_fails 2
+    }
+}
+
+. {
+    errors
+    health :8080
+    ready :8181
+    prometheus {$ADFILTER_NODE_METRICS:-127.0.0.1:9153}
+    # Sıra direktif listesiyle belirlenir: adfilter → cache → forward
+    adfilter /etc/adfilter/adfilter.yaml {
+        reload 5s
+        log_url {$ADFILTER_LOG_URL:-off}
+        log_password_file /run/secrets/clickhouse_node_password
+        log_ca_file /run/secrets/tls_ca
+        log_spool_dir /var/lib/adfilter/logspool
+    }
+    cache 300
+    forward . {$UPSTREAM_1:-1.1.1.1} {$UPSTREAM_2:-} {
+        health_check 5s
+    }
+}

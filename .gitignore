@@ -1,0 +1,12 @@
+/bin/
+*.keytab
+*.env
+.env*
+/data/
+node_modules/
+/secrets/
+/web/dist/
+/internal/webui/ui/*
+!/internal/webui/ui/placeholder.html
+/backups/
+/deploy/dns2/secrets/

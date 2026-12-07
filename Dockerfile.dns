@@ -1,0 +1,23 @@
+# syntax=docker/dockerfile:1
+# CoreDNS v1.14.7 (go.mod alt sınırı 1.25); Go 1.27 ile derlenip test edildi.
+FROM golang:1.27.4 AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+COPY . .
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/adfilter-dns ./cmd/adfilter-dns
+RUN mkdir -p /out/state && chown 65532:65532 /out/state
+
+# Docker 20.10+ konteynerlerde net.ipv4.ip_unprivileged_port_start=0 olduğundan
+# root olmayan kullanıcı 53'ü dinleyebilir.
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /out/adfilter-dns /adfilter-dns
+COPY --from=build --chown=65532:65532 /out/state /var/lib/adfilter
+COPY deploy/Corefile deploy/Corefile.static /etc/coredns/
+COPY deploy/emergency.yaml /etc/adfilter/emergency.yaml
+EXPOSE 53/udp 53/tcp 8080 8181 9153
+# Hazır olma (ready :8181): ilk durum yüklenip DNS dinlenmeye başlayınca sağlıklı.
+# Kontrol düzlemi beklemesi (startup_timeout 60s) için başlangıç süresi uzun tutulur.
+HEALTHCHECK --interval=15s --timeout=5s --start-period=90s CMD ["/adfilter-dns", "healthcheck"]
+ENTRYPOINT ["/adfilter-dns", "-conf", "/etc/coredns/Corefile"]

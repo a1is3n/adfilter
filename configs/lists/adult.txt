@@ -1,0 +1,5 @@
+# Örnek kategori listesi: düz, hosts ve adblock biçimleri desteklenir
+adult.example
+0.0.0.0 xxx.example
+||porn.example^
+*.wild.example
